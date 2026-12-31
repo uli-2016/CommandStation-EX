@@ -139,61 +139,57 @@ void Z21Throttle::broadcastFastClock(int16_t timeMinutes, int8_t rate) {
 
 void Z21Throttle::loop() {
   if (!z21Started) return;
-  // One complete UDP datagram at a time. Do not concatenate datagrams.
-  int len = NetworkClientUDP::client.parsePacket();
-  if (len <= 0) return;
-  if (len > 512) {
-    while (NetworkClientUDP::client.available()) NetworkClientUDP::client.read();
-    return;
-  }
-  byte data[512];
-  int received = NetworkClientUDP::client.read(data, sizeof(data));
-  if (received < 4) return;
-
-  IPAddress ip = NetworkClientUDP::client.remoteIP();
-  uint16_t port = NetworkClientUDP::client.remotePort();
-  int id = -1;
-
-  for (size_t i = 0; i < clientsUDP.size(); ++i)
-    if (clientsUDP[i].inUse && clientsUDP[i].remoteIP == ip && clientsUDP[i].remotePort == port) {
-      id = (int)i;
-      break;
+  int packetCount = 0;
+  int len = 0;
+  while (packetCount < 8 && (len = NetworkClientUDP::client.parsePacket()) > 0) {
+    packetCount++;
+    if (len > 512) {
+      while (NetworkClientUDP::client.available()) NetworkClientUDP::client.read();
+      continue;
     }
+    byte data[512];
+    int received = NetworkClientUDP::client.read(data, sizeof(data));
+    if (received < 4) continue;
 
-  if (id < 0) {
+    IPAddress ip = NetworkClientUDP::client.remoteIP();
+    uint16_t port = NetworkClientUDP::client.remotePort();
+    int id = -1;
+
     for (size_t i = 0; i < clientsUDP.size(); ++i)
-      if (!clientsUDP[i].inUse) {
+      if (clientsUDP[i].inUse && clientsUDP[i].remoteIP == ip && clientsUDP[i].remotePort == port) {
         id = (int)i;
         break;
       }
-    if (id < 0) {
-      if (clientsUDP.size() >= 12) return;
-      clientsUDP.emplace_back();
-      id = (int)clientsUDP.size() - 1;
-    }
-    clientsUDP[id].remoteIP = ip;
-    clientsUDP[id].remotePort = port;
-    clientsUDP[id].inUse = true;
-    clientsUDP[id].connected = true;
-    // Never switch track power on just because a client connects.
-    Z21Throttle *t = getOrAddThrottle(id);
-    if (t) {
-      t->notifyTrPw(TrackManager::getMainPower() == POWERMODE::ON ? 1 : 0);
-      t->notifyXStatusChanged();
-      t->notifyStatus();
-    }
-  }
 
-  clientsUDP[id].connected = true;
-  Z21Throttle *t = getOrAddThrottle(id);
-  if (!t) return;
-  t->lastHeartBeatDate = millis();
-  t->parse(data, received);
-  /*
-    for (Z21Throttle *it=firstThrottle; it; it=it->nextThrottle)
-      if (it->clientid>=0 && millis()-it->lastHeartBeatDate > Z21_TIMEOUT)
-        clientsUDP[it->clientid].connected=false;
-    } */
+    if (id < 0) {
+      for (size_t i = 0; i < clientsUDP.size(); ++i)
+        if (!clientsUDP[i].inUse) {
+          id = (int)i;
+          break;
+        }
+      if (id < 0) {
+        if (clientsUDP.size() >= 12) continue;
+        clientsUDP.emplace_back();
+        id = (int)clientsUDP.size() - 1;
+      }
+      clientsUDP[id].remoteIP = ip;
+      clientsUDP[id].remotePort = port;
+      clientsUDP[id].inUse = true;
+      clientsUDP[id].connected = true;
+      Z21Throttle *t = getOrAddThrottle(id);
+      if (t) {
+        t->notifyTrPw(TrackManager::getMainPower() == POWERMODE::ON ? 1 : 0);
+        t->notifyXStatusChanged();
+        t->notifyStatus();
+      }
+    }
+
+    clientsUDP[id].connected = true;
+    Z21Throttle *t = getOrAddThrottle(id);
+    if (!t) continue;
+    t->lastHeartBeatDate = millis();
+    t->parse(data, received);
+  }
 
   // Abgelaufene Clients bereinigen (Kap. 1.1: 1 Minute Timeout)
   for (Z21Throttle *it = firstThrottle; it != NULL; ) {
