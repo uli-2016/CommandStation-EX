@@ -76,6 +76,31 @@ WiFiUDP NetworkClientUDP::client;
 static bool z21Started = false;
 static bool emergencyStopActive = false;
 
+struct LocoStepModeEntry {
+  int addr;
+  byte steps; // 14, 28 oder 128
+};
+static std::vector<LocoStepModeEntry> locoStepModes;
+
+static byte getLocoStepMode(int addr) {
+  for (size_t i = 0; i < locoStepModes.size(); i++) {
+    if (locoStepModes[i].addr == addr) return locoStepModes[i].steps;
+  }
+  return 128;
+}
+
+static void setLocoStepMode(int addr, byte steps) {
+  for (size_t i = 0; i < locoStepModes.size(); i++) {
+    if (locoStepModes[i].addr == addr) {
+      locoStepModes[i].steps = steps;
+      return;
+    }
+  }
+  if (locoStepModes.size() < 64) {
+    locoStepModes.push_back({addr, steps});
+  }
+}
+
 bool Z21Throttle::begin() {
   if (z21Started) return true;
   if (!NetworkClientUDP::client.begin(Z21_UDPPORT)) {
@@ -86,20 +111,12 @@ bool Z21Throttle::begin() {
   DIAG(F("[Z21] UDP port %d active"), Z21_UDPPORT);
   return true;
 }
-/*
-  void Z21Throttle::broadcastLoco(int16_t cab) {
-  for (Z21Throttle *t=firstThrottle; t; t=t->nextThrottle)
-    if (t->clientid >= 0 && clientsUDP[t->clientid].ok() && t->isBroadcastFlag())
-      t->notifyLocoInfo((cab >> 8) & 0x3F, cab & 0xFF);
-  }  */
 
-void Z21Throttle::broadcastLoco(int16_t cab) {
+void Z21Throttle::broadcastLoco(int16_t inLocoAddress) {
   for (Z21Throttle *t = firstThrottle; t; t = t->nextThrottle) {
-    if (t->clientid >= 0 && clientsUDP[t->clientid].ok()) {
-      if ((t->broadcastFlags & BROADCAST_BASE_LOCOINFO) ||
-          ((t->broadcastFlags & BROADCAST_BASE) && t->isCabInUse(cab))) {
-        t->notifyLocoInfo((cab >> 8) & 0x3F, cab & 0xFF);
-      }
+    if (t->clientid >= 0 && clientsUDP[t->clientid].ok() &&
+        ((t->broadcastFlags & BROADCAST_BASE_LOCOINFO) || t->isCabInUse(inLocoAddress))) {
+      t->notifyLocoInfo(inLocoAddress >> 8, inLocoAddress & 0xFF);
     }
   }
 }
@@ -203,6 +220,7 @@ void Z21Throttle::loop() {
     it = next;
   }
 }
+
 
 /** Print the list of assigned locomotives. */
 void Z21Throttle::printLocomotives(bool addTab) {
@@ -492,7 +510,7 @@ bool Z21Throttle::isCabInUse(int cab) {
   return false;
 }
 
-// Kap. 4.4 LAN_X_LOCO_INFO (inkl. F29-F31 ab FW 1.42)
+// Kap. 4.4 LAN_X_LOCO_INFO (inkl. 14/28/128 Fahrstufen, C-Bit & F29-F31 ab FW 1.42)
 void Z21Throttle::notifyLocoInfo(byte inMSB, byte inLSB) {
   int locoAddress = ((inMSB & 0x3F) << 8) + inLSB;
   getOrAddLoco(locoAddress);
@@ -501,10 +519,35 @@ void Z21Throttle::notifyLocoInfo(byte inMSB, byte inLSB) {
     DIAG_Z21(F("[Z21] %d: Loco %d not found"), this->clientid, locoAddress);
     return;
   }
-  Z21Throttle::replyBuffer[0] = inMSB & 0x3F;;	// loco address msb
-  Z21Throttle::replyBuffer[1] = inLSB;            // loco address lsb
-  Z21Throttle::replyBuffer[2] = 0b00000100; // 0000CKKK	 C = already controlled    KKK = speed steps 000:14, 010:28, 100:128
-  Z21Throttle::replyBuffer[3] = slot->getTargetSpeed() & 0x7F; // RVVVVVVV  R = forward    VVVVVVV = speed
+
+  Z21Throttle::replyBuffer[0] = inMSB & 0x3F; // loco address msb
+  Z21Throttle::replyBuffer[1] = inLSB;        // loco address lsb
+
+  byte steps = getLocoStepMode(locoAddress);
+  byte modeBits = 0b00000100; // 100 = 128 Fahrstufen
+  if (steps == 14)      modeBits = 0b00000000; // 000 = 14 Fahrstufen
+  else if (steps == 28) modeBits = 0b00000010; // 010 = 28 Fahrstufen
+  Z21Throttle::replyBuffer[2] = modeBits;
+
+  byte rawTarget = slot->getTargetSpeed() & 0x7F; // 0=Stop, 1=E-Stop, 2..127=Fahrt
+  byte z21Speed = rawTarget;
+
+  if (steps == 28 && rawTarget >= 2) {
+    // Exakte Umkehrung zu (step28 * 4 + 2)
+    int s28 = (rawTarget - 2) / 4;
+    if (s28 < 1) s28 = 1;
+    if (s28 > 28) s28 = 28;
+    byte base = ((s28 - 1) / 2) + 2;          // 2..15
+    byte half = ((s28 - 1) % 2) ? 0x10 : 0x00;
+    z21Speed = base | half;
+  } else if (steps == 14 && rawTarget >= 2) {
+    int s14 = ((rawTarget - 2) / 8) + 2;      // 2..15
+    if (s14 < 2) s14 = 2;
+    if (s14 > 15) s14 = 15;
+    z21Speed = s14;
+  }
+
+  Z21Throttle::replyBuffer[3] = z21Speed; // RVVVVVVV  R = forward  VVVVVVV = speed
   if ((slot->getTargetSpeed() & 0x80) != 0) bitSet(Z21Throttle::replyBuffer[3], 7);
 
   uint32_t functionMap = slot->getFunctions();
@@ -513,24 +556,19 @@ void Z21Throttle::notifyLocoInfo(byte inMSB, byte inLSB) {
   // D = double traction  S = Smartsearch  L = F0  F = F4  G = F3  H = F2  J = F1
   Z21Throttle::replyBuffer[4] = (functionMap >> 1) & 0x0F; // functions F1 to F4
   if (functionMap & 1) Z21Throttle::replyBuffer[4] += 16;  // set F0 (Light)
-  functionMap >>= 5;                    // shift out the 5 bits which are not needed any more
+  functionMap >>= 5; // shift out the 5 bits which are not needed any more
 
-  Z21Throttle::replyBuffer[5] = functionMap & 0xFF; // function  F5 to F12;  F5 is bit0
-  functionMap >>= 8; // shift out 8 more
+  Z21Throttle::replyBuffer[5] = functionMap & 0xFF; // function F5 to F12;  F5 is bit0
+  functionMap >>= 8;
   Z21Throttle::replyBuffer[6] = functionMap & 0xFF; // function F13 to F20; F13 is bit0
-  functionMap >>= 8; // shift out 8 more
+  functionMap >>= 8;
   Z21Throttle::replyBuffer[7] = functionMap & 0xFF; // function F21 to F28; F21 is bit0
-  functionMap >>= 8; // shift out 8 more
-  Z21Throttle::replyBuffer[8] = functionMap & 0x07; // function F29 to F31; F28 is bit0
+  functionMap >>= 8;
+  Z21Throttle::replyBuffer[8] = functionMap & 0x07; // function F29 to F31; F29 is bit0
 
   notify(HEADER_LAN_XPRESS_NET, LAN_X_HEADER_LOCO_INFO, Z21Throttle::replyBuffer, 9, false);
 
   DIAG_Z21BROADCAST(F("[Z21] %d: Notify loco %d"), this->clientid, locoAddress);
-  /*
-    if (TrackManager::getMainPower()==POWERMODE::OFF)
-      notifyTrPw(0);
-    else
-      notifyTrPw(1);  */
 }
 
 // This variant is called from the broadcast function when turnouts change
@@ -676,33 +714,34 @@ void Z21Throttle::setSpeed(byte inNbSteps, byte inDB1, byte inDB2, byte inDB3) {
     byte step14 = rawSpeed & 0x0F;
     if (step14 == 0) dccexSpeed = 0;
     else if (step14 == 1) dccexSpeed = 1; // E-Stop
-    else dccexSpeed = map(step14, 2, 15, 2, 127);
+    else dccexSpeed = (step14 - 2) * 8 + 2; // Exakt umkehrbar (2..106)
   } else if (inNbSteps == 28) {
-    // Bei DCC 28 liegt das Zwischenbit in Bit 4 (0x10), die Basisstufen in Bit 0..3
     byte base = rawSpeed & 0x0F;
     byte half = (rawSpeed & 0x10) ? 1 : 0;
     if (base == 0) dccexSpeed = 0;
     else if (base == 1) dccexSpeed = 1; // E-Stop
     else {
-      byte step28 = (base - 2) * 2 + 1 + half; // Ergibt 1..28
-      dccexSpeed = map(step28, 1, 28, 2, 127);
+      byte step28 = (base - 2) * 2 + 1 + half; // 1..28
+      dccexSpeed = step28 * 4 + 2;             // 6..114, exakt 1:1 umkehrbar!
     }
   }
   int locoAddress = ((inDB1 & 0x3F) << 8) + inDB2;
   if (getOrAddLoco(locoAddress) == -1) return;
+  setLocoStepMode(locoAddress, inNbSteps);
+  
   if (emergencyStopActive && dccexSpeed > 1) {
     emergencyStopActive = false;
     CommandDistributor::broadcastPower();
   }
   DCC::setThrottle(locoAddress, dccexSpeed, isForward);
-  notifyLocoInfo(inDB1, inDB2); // Sofortige Bestätigung an die WLANMAUS (inkl. Richtung & F-Tasten)!
+  Z21Throttle::broadcastLoco(locoAddress); // Sofortige Synchronisation an App UND WLANMAUS!
 }
 // Kap. 4.5 LAN_X_SET_LOCO_E_STOP
 void Z21Throttle::setLocoEStop(byte inDB1, byte inDB2) {
   int locoAddress = ((inDB1 & 0x3F) << 8) + inDB2;
   if (getOrAddLoco(locoAddress) == -1) return;
   DCC::setThrottle(locoAddress, 1, DCC::getThrottleDirection(locoAddress));
-  notifyLocoInfo(inDB1, inDB2);
+  Z21Throttle::broadcastLoco(locoAddress);
 }
 
 void Z21Throttle::setTurnout(byte addrMSB, byte addrLSB, byte command) {
@@ -745,7 +784,9 @@ void Z21Throttle::setFunction(byte inDB1, byte inDB2, byte inDB3) {
     activeFlag = !DCC::getFn(locoAddress, function);
   }
   DCC::setFn(locoAddress, function, activeFlag);
+  Z21Throttle::broadcastLoco(locoAddress);
 }
+
 // Kap. 4.3.2 LAN_X_SET_LOCO_FUNCTION_GROUP
 void Z21Throttle::setFunctionGroup(byte inGroup, byte inDB1, byte inDB2, byte inFunctions) {
   int locoAddress = ((inDB1 & 0x3F) << 8) + inDB2;
@@ -767,6 +808,7 @@ void Z21Throttle::setFunctionGroup(byte inGroup, byte inDB1, byte inDB2, byte in
       }
     }
   }
+  Z21Throttle::broadcastLoco(locoAddress);
 }
 
 void Z21CvValueCallback(int16_t inValue) {
@@ -1053,6 +1095,13 @@ bool Z21Throttle::parse(const byte *rawPacket, size_t rawPacketLen) {
         break;
       case HEADER_LAN_GET_LOCOMODE:
         if (lengthData >= 2) notifyLocoMode(DB[0], DB[1]);
+        break;
+      case 0x61: // HEADER_LAN_SET_LOCOMODE (Z21 App Lokformat DCC/MM)
+        if (lengthData >= 3) {
+          int locoAddress = ((DB[0] & 0x3F) << 8) + DB[1];
+          getOrAddLoco(locoAddress);
+          notifyLocoMode(DB[0], DB[1]);
+        }
         break;
       case HEADER_LAN_GET_TURNOUTMODE:
         if (lengthData >= 2) notifyTurnoutMode(DB[0], DB[1]);
