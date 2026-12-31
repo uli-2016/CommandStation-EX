@@ -143,7 +143,9 @@ void Z21Throttle::broadcastPower() {
         t->notifyStopped();             // 0x81 0x00 (Nothalt aktiv)
       }
       t->notifyXStatusChanged();        // 0x62 0x22 <State> (Z21 App Balken & STOP!)
-      t->notifyStatus();                // 0x84 SystemState für Z21 App
+      if (t->broadcastFlags & BROADCAST_SYSTEM) {
+        t->notifyStatus();              // 0x84 SystemState nur für abonnierte Apps
+      }
     }
   }
 }
@@ -307,7 +309,10 @@ Z21Throttle::Z21Throttle(int inClientId) {
 
 Z21Throttle::~Z21Throttle() {
   DIAG_Z21(F("[Z21] Deleting Throttle client UDP %d"), this->clientid);
-  if (readWriteThrottle == this) readWriteThrottle = NULL;
+  if (readWriteThrottle == this) {
+    readWriteThrottle = NULL;
+    CommandDistributor::broadcastPower();
+  }
   if (firstThrottle == this) {
     firstThrottle = this->nextThrottle;
     return;
@@ -813,16 +818,18 @@ void Z21Throttle::setFunctionGroup(byte inGroup, byte inDB1, byte inDB2, byte in
 
 void Z21CvValueCallback(int16_t inValue) {
   Z21Throttle::cvValue = inValue;
-  if (Z21Throttle::readWriteThrottle) {
+  Z21Throttle *caller = Z21Throttle::readWriteThrottle;
+  Z21Throttle::readWriteThrottle = NULL; // Zuerst freigeben, damit Status-Updates wieder normal melden
+
+  if (caller) {
     if (inValue == -1) {
-      Z21Throttle::readWriteThrottle->notifyCvNACK(Z21Throttle::cvAddress);
+      caller->notifyCvNACK(Z21Throttle::cvAddress);
     } else {
-      Z21Throttle::readWriteThrottle->notifyCvRead(Z21Throttle::cvAddress, inValue);
+      caller->notifyCvRead(Z21Throttle::cvAddress, inValue);
     }
-    // Programmiermodus beenden und Gleisspannung wieder melden (Z21 Spez. Kap. 6.1/6.2)
-    Z21Throttle::readWriteThrottle->notifyTrPw(TrackManager::getMainPower() == POWERMODE::ON ? 1 : 0);
   }
-  Z21Throttle::readWriteThrottle = NULL;
+  // Programmiermodus beenden und aktuellen Zentralenstatus an alle Clients melden
+  CommandDistributor::broadcastPower();
 }
 
 void Z21Throttle::cvReadProg(byte inDB1, byte inDB2) {
