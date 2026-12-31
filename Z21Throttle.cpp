@@ -5,7 +5,7 @@
     Patched for Z21 LAN Protocol V1.13 / WLANMAUS newGen compatibility
     All rights reserved.
 
-    This file is part of CommandStation-EX-Labox
+    This file is part of CommandStation-EX-with-Z21
 
     This is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
